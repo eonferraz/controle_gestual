@@ -19,7 +19,7 @@
     "cursor": {
       "enabled": true,
       "dominant_hand": "right",
-      "movement_range_percent": 45.0,
+      "movement_range_percent": 39.967811158798284,
       "max_speed_px_per_second": 6000.0,
       "min_speed_px_per_second": 1100.0,
       "deadzone_pixels": 3.2,
@@ -53,13 +53,13 @@
       "cooldown_seconds": 0.65
     },
     "gestures_one_hand": {
-      "INDEX_PINCH": "left_click",
+      "INDEX_PINCH": "left_click_drag",
       "MIDDLE_PINCH": "left_click",
-      "FIST": "none",
-      "V_SIGN": "none",
-      "SPOCK": "left_click_drag",
-      "THUMB_PINKY": "none",
-      "INDEX_ONLY": "show_desktop",
+      "FIST": "show_desktop",
+      "V_SIGN": "task_view",
+      "SPOCK": "center_cursor",
+      "THUMB_PINKY": "pause_toggle",
+      "INDEX_ONLY": "none",
       "THUMBS_UP": "none",
       "OPEN_PALM": "none"
     },

@@ -14,35 +14,35 @@
     "model_complexity": 0,
     "detection_confidence": 0.65,
     "tracking_confidence": 0.65,
-    "index_pinch_threshold": 0.75,
-    "middle_pinch_threshold": 0.75,
-    "v_gap_threshold": 0.9644754459956857,
+    "index_pinch_threshold": 0.54,
+    "middle_pinch_threshold": 0.55,
+    "v_gap_threshold": 0.82940742653114,
     "shape_calibrated": true,
-    "fist_tip_distance_max_ratio": 2.980789896039224,
-    "open_tip_distance_min_ratio": 3.2745562740089014,
-    "hand_loss_grace_seconds": 0.14,
-    "gesture_confirmation_seconds": 0.055,
-    "gesture_release_seconds": 0.06,
+    "fist_tip_distance_max_ratio": 3.092567769743484,
+    "open_tip_distance_min_ratio": 3.405748387446829,
+    "hand_loss_grace_seconds": 0.28,
+    "gesture_confirmation_seconds": 0.11,
+    "gesture_release_seconds": 0.12,
     "gesture_hold_seconds": 0.35
   },
   "cursor": {
     "enabled": true,
     "dominant_hand": "right",
-    "movement_range_percent": 55.0,
-    "max_speed_px_per_second": 7200.0,
-    "min_speed_px_per_second": 1350.0,
-    "deadzone_pixels": 1.2,
+    "movement_range_percent": 39.967811158798284,
+    "max_speed_px_per_second": 6000.0,
+    "min_speed_px_per_second": 1100.0,
+    "deadzone_pixels": 3.2,
     "adaptive_enabled": true,
-    "stationary_deadzone_multiplier": 1.6,
-    "hand_speed_for_max": 0.95,
-    "acceleration_curve": 0.62,
-    "one_euro_min_cutoff": 1.25,
-    "one_euro_beta": 1.05,
+    "stationary_deadzone_multiplier": 2.6,
+    "hand_speed_for_max": 1.0,
+    "acceleration_curve": 0.7,
+    "one_euro_min_cutoff": 0.7,
+    "one_euro_beta": 0.8,
     "one_euro_d_cutoff": 1.0
   },
   "actions": {
-    "click_cooldown_seconds": 0.1,
-    "drag_hold_seconds": 0.3,
+    "click_cooldown_seconds": 0.18,
+    "drag_hold_seconds": 0.48,
     "repeat_seconds": 0.08,
     "scroll_deadzone_ratio": 0.055,
     "scroll_gain": 42.0,
@@ -51,13 +51,13 @@
   },
   "gestures_one_hand": {
     "INDEX_PINCH": "left_click_drag",
-    "MIDDLE_PINCH": "right_click",
-    "FIST": "none",
-    "V_SIGN": "none",
-    "SPOCK": "none",
-    "THUMB_PINKY": "none",
-    "INDEX_ONLY": "task_view",
-    "THUMBS_UP": "show_desktop",
+    "MIDDLE_PINCH": "left_click",
+    "FIST": "show_desktop",
+    "V_SIGN": "task_view",
+    "SPOCK": "center_cursor",
+    "THUMB_PINKY": "pause_toggle",
+    "INDEX_ONLY": "none",
+    "THUMBS_UP": "none",
     "OPEN_PALM": "none"
   },
   "gestures_two_hands": {
@@ -79,7 +79,7 @@
     "OPEN_PALM_PULL": "left_click"
   },
   "bimanual": {
-    "together_distance_ratio": 2.9180767745945055,
+    "together_distance_ratio": 3.2,
     "motion_velocity_ratio_per_second": 0.75,
     "motion_confirmation_seconds": 0.06,
     "rotation_velocity_degrees_per_second": 95.0
@@ -98,6 +98,6 @@
     "window_height": 720
   },
   "profiles": {
-    "active": "Rápido"
+    "active": "Paulo"
   }
 }
