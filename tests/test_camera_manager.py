@@ -45,3 +45,65 @@ def test_refresh_only_schedules_scan_and_does_not_block():
         assert elapsed < 0.02
     finally:
         manager.close()
+
+
+class FallbackCV2(FakeCV2):
+    CAP_MSMF = 1400
+    CAP_ANY = 0
+
+    def __init__(self):
+        self.attempts = []
+
+    def VideoCapture(self, index, backend):
+        self.attempts.append((index, backend))
+        capture = FakeCapture(index)
+        capture.isOpened = lambda: backend == self.CAP_MSMF
+        return capture
+
+
+def test_open_falls_back_to_media_foundation():
+    api = FallbackCV2()
+    manager = DynamicCameraManager(
+        {"scan_limit": 1, "scan_interval_seconds": 60, "width": 640, "height": 360},
+        cv2_api=api,
+    )
+    try:
+        assert manager.select(0)
+        assert manager.active_index == 0
+        assert (0, api.CAP_DSHOW) in api.attempts
+        assert (0, api.CAP_MSMF) in api.attempts
+    finally:
+        manager.close()
+
+
+class CountingCV2(FakeCV2):
+    def __init__(self):
+        self.attempts = []
+
+    def VideoCapture(self, index, backend):
+        self.attempts.append((index, backend))
+        return FakeCapture(index)
+
+
+def test_preferred_camera_opens_without_scanning_missing_indexes():
+    api = CountingCV2()
+    manager = DynamicCameraManager(
+        {
+            "preferred_index": 0,
+            "scan_limit": 12,
+            "scan_interval_seconds": 60,
+            "scan_while_active": False,
+            "width": 640,
+            "height": 360,
+        },
+        cv2_api=api,
+    )
+    try:
+        # Mesmo ao acordar pelo intervalo, uma câmera ativa não deve provocar
+        # nova sondagem de backends (somente refresh(force=True) faz isso).
+        manager._scan_now.set()
+        time.sleep(0.02)
+        assert manager.active_index == 0
+        assert {index for index, _backend in api.attempts} == {0}
+    finally:
+        manager.close()

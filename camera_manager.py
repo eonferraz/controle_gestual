@@ -26,8 +26,19 @@ class DynamicCameraManager:
         self._available_lock = threading.RLock()
         self._settings_lock = threading.RLock()
         self._scan_now = threading.Event()
+        self._full_scan_now = threading.Event()
         self._stop = threading.Event()
         self._scan_thread = threading.Thread(target=self._scan_loop, name="CameraScanner", daemon=True)
+
+        # A câmera configurada é o caminho comum. Abri-la antes de iniciar a
+        # enumeração evita esperar a sondagem de todos os índices inexistentes.
+        preferred = self._preferred_index()
+        if preferred is not None:
+            try:
+                self.select(preferred)
+            except Exception:
+                # O scanner em background ainda tentará encontrar outra câmera.
+                pass
         self._scan_thread.start()
 
     @property
@@ -38,18 +49,43 @@ class DynamicCameraManager:
     def update_settings(self, settings: dict) -> None:
         with self._settings_lock:
             self.settings = dict(settings)
-        self.refresh(force=True)
+        # Recarregar limiares/gestos não deve disparar uma enumeração completa
+        # dos dispositivos. Se não há câmera, apenas acordamos o scanner leve.
+        if self.active_index is None:
+            self._scan_now.set()
 
     def _settings_snapshot(self) -> dict:
         with self._settings_lock:
             return dict(self.settings)
 
+    def _preferred_index(self) -> int | None:
+        preferred = self._settings_snapshot().get("preferred_index")
+        try:
+            return int(preferred) if preferred is not None else None
+        except (TypeError, ValueError):
+            return None
+
     def _open(self, index: int, configure: bool = True):
         settings = self._settings_snapshot()
-        backend = getattr(self.cv2, "CAP_DSHOW", 0) if hasattr(self.cv2, "CAP_DSHOW") else 0
-        cap = self.cv2.VideoCapture(index, backend)
-        if not cap.isOpened():
-            cap.release()
+        # DirectShow costuma ter a menor latencia, mas nao abre todas as cameras
+        # modernas/virtuais do Windows. Tente os backends disponiveis antes de
+        # declarar o dispositivo ausente.
+        backends: list[int] = []
+        for name in ("CAP_DSHOW", "CAP_MSMF", "CAP_ANY"):
+            backend = getattr(self.cv2, name, None)
+            if backend is not None and backend not in backends:
+                backends.append(backend)
+        if not backends:
+            backends.append(0)
+
+        cap = None
+        for backend in backends:
+            candidate = self.cv2.VideoCapture(index, backend)
+            if candidate.isOpened():
+                cap = candidate
+                break
+            candidate.release()
+        if cap is None:
             return None
         if configure:
             cap.set(self.cv2.CAP_PROP_FRAME_WIDTH, int(settings.get("width", 640)))
@@ -68,32 +104,51 @@ class DynamicCameraManager:
         finally:
             probe.release()
 
-    def _perform_scan(self) -> None:
+    def _perform_scan(self, full: bool = True) -> None:
         settings = self._settings_snapshot()
         limit = min(32, max(1, int(settings.get("scan_limit", 12))))
-        active = self.active_index
         found: list[int] = []
-        for index in range(limit):
+        preferred = self._preferred_index()
+        indexes = list(range(limit))
+        if preferred is not None and 0 <= preferred < limit:
+            indexes.remove(preferred)
+            indexes.insert(0, preferred)
+
+        for index in indexes:
             if self._stop.is_set():
                 return
             # Nunca tentamos reabrir a câmera que está fornecendo frames ao tracking.
-            if index == active:
+            if index == self.active_index:
                 found.append(index)
+                if not full:
+                    return
                 continue
             if self._probe(index):
                 found.append(index)
-        with self._available_lock:
-            self._available = sorted(set(found))
+                self._add_available(index)
+                # Na descoberta automática basta achar uma câmera utilizável. A
+                # lista completa continua disponível pelo botão "Atualizar".
+                if not full:
+                    return
+        if full:
+            with self._available_lock:
+                self._available = sorted(set(found))
 
     def _scan_loop(self) -> None:
-        # Primeiro scan imediatamente; os seguintes respeitam o intervalo.
+        # Sem câmera, procura apenas até encontrar a primeira. Com câmera ativa,
+        # não abre backends periodicamente: isso pode bloquear o driver que está
+        # entregando os frames. Uma busca completa ocorre apenas sob solicitação.
         while not self._stop.is_set():
-            try:
-                self._perform_scan()
-            except Exception:
-                # Descoberta de dispositivos nunca deve derrubar o runtime.
-                pass
             settings = self._settings_snapshot()
+            full_scan = self._full_scan_now.is_set()
+            self._full_scan_now.clear()
+            scan_while_active = bool(settings.get("scan_while_active", False))
+            if full_scan or self.active_index is None or scan_while_active:
+                try:
+                    self._perform_scan(full=full_scan)
+                except Exception:
+                    # Descoberta de dispositivos nunca deve derrubar o runtime.
+                    pass
             interval = max(1.0, float(settings.get("scan_interval_seconds", 5.0)))
             self._scan_now.wait(timeout=interval)
             self._scan_now.clear()
@@ -101,6 +156,7 @@ class DynamicCameraManager:
     def refresh(self, force: bool = False) -> list[int]:
         """Agenda uma nova enumeração sem bloquear o thread chamador."""
         if force:
+            self._full_scan_now.set()
             self._scan_now.set()
         return self.available
 
@@ -137,12 +193,7 @@ class DynamicCameraManager:
         choices = self.available
         if not choices:
             return None
-        settings = self._settings_snapshot()
-        preferred = settings.get("preferred_index")
-        try:
-            preferred = int(preferred) if preferred is not None else None
-        except (TypeError, ValueError):
-            preferred = None
+        preferred = self._preferred_index()
         if preferred in choices:
             return preferred
         return choices[0]

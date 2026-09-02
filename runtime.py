@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -8,6 +9,10 @@ from typing import Any
 
 import cv2
 
+# Frames pequenos ficam mais rápidos com poucas threads e deixam núcleos livres
+# para o MediaPipe e para a interface. Em máquinas de 2 núcleos, respeita o limite.
+cv2.setNumThreads(min(4, max(1, os.cpu_count() or 1)))
+
 from calibration import HandCalibration
 from camera_manager import DynamicCameraManager
 from config_manager import ConfigManager
@@ -15,6 +20,7 @@ from gesture_engine import GestureEngine
 from hand_tracker import HandObservation, HandTracker
 from mouse_controller import MouseController
 from native_log_silencer import NativeLogSilencer
+from performance_policy import disable_background_throttling, prioritize_current_thread
 from temporal import OneEuroFilter
 
 
@@ -78,6 +84,7 @@ class GestureRuntime:
     def start(self) -> None:
         if self.thread and self.thread.is_alive():
             return
+        disable_background_throttling()
         self.thread = threading.Thread(target=self._run, name="GestureRuntime", daemon=True)
         self.thread.start()
 
@@ -102,7 +109,9 @@ class GestureRuntime:
         with self._preview_lock:
             if self._preview_seq == last_seq or self._preview_frame is None:
                 return self._preview_seq, None
-            return self._preview_seq, self._preview_frame.copy()
+            # O frame publicado não volta a ser alterado pelo runtime. Retornar a
+            # referência evita uma cópia completa a cada atualização da interface.
+            return self._preview_seq, self._preview_frame
 
     def _publish_preview(self, frame: Any | None) -> None:
         with self._preview_lock:
@@ -134,6 +143,7 @@ class GestureRuntime:
         return min(observations, key=lambda o: abs(o.center[0] - 0.5))
 
     def _run(self) -> None:
+        prioritize_current_thread()
         cfg = self.config_manager.snapshot()
         mouse = MouseController()
         calibration = HandCalibration.load()
@@ -196,6 +206,10 @@ class GestureRuntime:
                         preview_enabled = bool(value)
                         if not preview_enabled:
                             self._publish_preview(None)
+                    elif name == "preview_runtime":
+                        # Pausa temporária em segundo plano sem descartar o
+                        # último frame que a interface já exibiu.
+                        preview_enabled = bool(value)
                     elif name == "reload_config":
                         cfg = self.config_manager.load()
                         cameras.update_settings(cfg["camera"])
@@ -284,7 +298,9 @@ class GestureRuntime:
                 output = engine.update(observations, now)
 
                 if preview_enabled and now >= next_preview_at:
-                    preview = tracking_frame.copy()
+                    # O frame de tracking não é mais usado neste ciclo, portanto
+                    # pode receber o desenho sem uma alocação/cópia adicional.
+                    preview = tracking_frame
                     tracker.draw(preview, observations)
                     text = (
                         f"Maos {len(observations)} | {output.one_hand_gesture}/{output.one_phase} | "

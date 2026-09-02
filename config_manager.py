@@ -13,6 +13,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "camera": {
         "scan_limit": 12,
         "scan_interval_seconds": 5.0,
+        "scan_while_active": False,
         "width": 640,
         "height": 360,
         "tracking_width": 480,

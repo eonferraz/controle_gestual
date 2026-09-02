@@ -103,6 +103,8 @@ Scanner de câmeras: thread independente
 
 O diagnóstico apenas lê valores que o runtime já calculou. Perfis e calibração automática só fazem trabalho extra quando usados.
 
+No Windows, o tracking mantém prioridade acima do normal e não entra em redução de velocidade quando a janela perde o foco. O preview é pausado automaticamente em segundo plano e retomado quando a aplicação volta à frente.
+
 ## Instalação
 
 1. Execute `instalar.bat`.

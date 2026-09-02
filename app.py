@@ -18,6 +18,7 @@ from gesture_engine import (
     ONE_HAND_GESTURE_LABELS,
     TWO_HAND_GESTURE_LABELS,
 )
+from performance_policy import is_foreground_window
 from profiles import BUILTIN_PROFILES, ProfileStore
 from runtime import GestureRuntime
 
@@ -450,8 +451,9 @@ class MainApp(tk.Tk):
         self.config_manager=ConfigManager(); cfg=self.config_manager.snapshot(); self.geometry(f"{cfg['ui']['window_width']}x{cfg['ui']['window_height']}"); self.minsize(940,640)
         self.runtime=GestureRuntime(self.config_manager); self.runtime.start(); self.preview_visible=bool(cfg["ui"].get("preview_visible",True)); self.photo=None; self.preview_seq=-1
         self.camera_var=tk.StringVar(); self.status_var=tk.StringVar(value="Inicializando"); self.detail_var=tk.StringVar(value="")
+        self._last_camera_indexes=(); self._last_control_enabled=None; self._runtime_preview_enabled=None
         self.current_view = "control"
-        self._build(); self.protocol("WM_DELETE_WINDOW",self.close); self.after(80,self.refresh_ui)
+        self._build(); self.protocol("WM_DELETE_WINDOW",self.close); self.bind("<FocusIn>",lambda _event:self.after_idle(self._sync_preview_processing)); self.after(80,self.refresh_ui)
 
     def _build(self):
         top=ttk.Frame(self,padding=10); top.pack(fill="x")
@@ -482,7 +484,7 @@ class MainApp(tk.Tk):
         if name=="settings": self.settings_view.reload_from_disk()
         self.current_view = name
         # Preview é caro para a UI; fora da tela principal ele é suspenso temporariamente.
-        self.runtime.command("preview", self.preview_visible if name == "control" else False)
+        self._sync_preview_processing()
         if name == "gesture_cal":
             self.runtime.command("set_control", False)
         self.views[name].pack(fill="both",expand=True)
@@ -493,32 +495,45 @@ class MainApp(tk.Tk):
             index=int(value); cfg=self.config_manager.snapshot(); cfg["camera"]["preferred_index"]=index; self.config_manager.replace(cfg); self.runtime.command("select_camera",index)
 
     def toggle_preview(self):
-        self.preview_visible=not self.preview_visible; cfg=self.config_manager.snapshot(); cfg["ui"]["preview_visible"]=self.preview_visible; self.config_manager.replace(cfg); self.runtime.command("preview", self.preview_visible if self.current_view == "control" else False)
+        self.preview_visible=not self.preview_visible; cfg=self.config_manager.snapshot(); cfg["ui"]["preview_visible"]=self.preview_visible; self.config_manager.replace(cfg); self._sync_preview_processing()
         if self.preview_visible:
             self.preview_frame.pack(fill="both",expand=True,before=self.footer); self.preview_button.configure(text="Ocultar vídeo")
         else:
-            self.preview_frame.pack_forget(); self.preview_button.configure(text="Mostrar vídeo")
+            self.preview_frame.pack_forget(); self.preview_button.configure(text="Mostrar vídeo"); self.photo=None; self.preview_label.configure(image="")
 
     def open_calibration(self):
         self.runtime.command("set_control",False); CalibrationWindow(self,self.runtime,lambda:None)
 
+    def _sync_preview_processing(self):
+        foreground=is_foreground_window(self.winfo_id()) and self.state()!="iconic"
+        enabled=bool(self.preview_visible and self.current_view=="control" and foreground)
+        if enabled!=self._runtime_preview_enabled:
+            self.runtime.command("preview_runtime",enabled); self._runtime_preview_enabled=enabled
+        return foreground
+
     def refresh_ui(self):
-        state=self.runtime.state(); indexes=[str(i) for i in state.camera_indexes]; self.camera_combo["values"]=indexes
+        foreground=self._sync_preview_processing()
+        state=self.runtime.state(); indexes=tuple(str(i) for i in state.camera_indexes)
+        if indexes!=self._last_camera_indexes: self.camera_combo["values"]=indexes; self._last_camera_indexes=indexes
         if state.active_camera is not None and self.camera_var.get()!=str(state.active_camera): self.camera_var.set(str(state.active_camera))
-        self.status_var.set(state.message)
-        self.detail_var.set(f"FPS tracking {state.fps:.1f} | mãos {state.hand_count} | 1M {state.one_hand_gesture}/{state.one_phase} | composto {state.compound_gesture} | 2M {state.two_hand_gesture} | ação {state.active_action}")
-        self.control_button.configure(text="Pausar controle" if state.control_enabled else "Ativar controle")
+        if self.status_var.get()!=state.message: self.status_var.set(state.message)
+        detail=f"FPS tracking {state.fps:.1f} | mãos {state.hand_count} | 1M {state.one_hand_gesture}/{state.one_phase} | composto {state.compound_gesture} | 2M {state.two_hand_gesture} | ação {state.active_action}"
+        if self.detail_var.get()!=detail: self.detail_var.set(detail)
+        if self._last_control_enabled!=state.control_enabled:
+            self.control_button.configure(text="Pausar controle" if state.control_enabled else "Ativar controle"); self._last_control_enabled=state.control_enabled
         if self.current_view == "diagnostics":
             self.diagnostics_view.update_state(state)
-        if self.preview_visible and self.current_view == "control":
+        if self._runtime_preview_enabled:
             seq,preview=self.runtime.preview(self.preview_seq)
             if seq!=self.preview_seq:
                 self.preview_seq=seq
                 if preview is None:
                     self.photo=None; self.preview_label.configure(image="")
                 else:
-                    frame=cv2.cvtColor(preview,cv2.COLOR_BGR2RGB); h,w=frame.shape[:2]; max_w=max(320,self.winfo_width()-40); max_h=max(240,self.winfo_height()-180); scale=min(max_w/w,max_h/h,1.7); nw,nh=max(1,int(w*scale)),max(1,int(h*scale)); image=Image.fromarray(frame).resize((nw,nh),Image.Resampling.BILINEAR); self.photo=ImageTk.PhotoImage(image=image); self.preview_label.configure(image=self.photo)
-        self.after(80,self.refresh_ui)
+                    frame=cv2.cvtColor(preview,cv2.COLOR_BGR2RGB); h,w=frame.shape[:2]; max_w=max(320,self.winfo_width()-40); max_h=max(240,self.winfo_height()-180); scale=min(max_w/w,max_h/h,1.7); nw,nh=max(1,int(w*scale)),max(1,int(h*scale)); frame=cv2.resize(frame,(nw,nh),interpolation=cv2.INTER_LINEAR) if (nw,nh)!=(w,h) else frame; image=Image.fromarray(frame); self.photo=ImageTk.PhotoImage(image=image); self.preview_label.configure(image=self.photo)
+        # Em segundo plano, a UI só verifica quando deve voltar; o tracking
+        # permanece independente e com prioridade elevada.
+        self.after(80 if foreground else 250,self.refresh_ui)
 
     def close(self):
         self.runtime.stop(); self.destroy()

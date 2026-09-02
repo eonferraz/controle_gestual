@@ -73,7 +73,14 @@ class HandTracker:
             old.close()
 
     def process_all(self, rgb_frame) -> list[HandObservation]:
-        result = self.hands.process(rgb_frame)
+        # O MediaPipe pode reutilizar o buffer de entrada quando ele é marcado
+        # como somente leitura, evitando uma cópia interna por frame.
+        was_writeable = rgb_frame.flags.writeable
+        rgb_frame.flags.writeable = False
+        try:
+            result = self.hands.process(rgb_frame)
+        finally:
+            rgb_frame.flags.writeable = was_writeable
         if not result.multi_hand_landmarks:
             return []
         handed = getattr(result, "multi_handedness", None) or []
