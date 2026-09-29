@@ -18,6 +18,7 @@ from gesture_engine import (
     ONE_HAND_GESTURE_LABELS,
     TWO_HAND_GESTURE_LABELS,
 )
+from head_calibration import calculate_head_calibration
 from performance_policy import is_foreground_window
 from profiles import BUILTIN_PROFILES, ProfileStore
 from runtime import GestureRuntime
@@ -57,6 +58,18 @@ SLIDER_SPECS = [
     {"section":"ui","key":"preview_fps","label":"FPS do vídeo de preview","min":5.0,"max":24.0,"format":"{:.0f} FPS","description":"Só afeta o vídeo da interface; o tracking continua independente.","minus":"menos = interface mais leve","plus":"mais = preview mais fluido e maior uso de CPU"},
 ]
 
+HEAD_SLIDER_SPECS = [
+    {"section":"head","key":"yaw_deadzone_degrees","label":"Zona neutra horizontal","min":0.5,"max":10.0,"format":"{:.1f}°","description":"Quanto você pode girar o rosto para os lados sem mover o cursor.","minus":"menos = responde a giros menores","plus":"mais = cursor mais firme ao olhar para frente"},
+    {"section":"head","key":"pitch_deadzone_degrees","label":"Zona neutra vertical","min":0.5,"max":10.0,"format":"{:.1f}°","description":"Quanto você pode inclinar o rosto para cima ou para baixo sem mover o cursor.","minus":"menos = responde a inclinações menores","plus":"mais = cursor mais firme na posição neutra"},
+    {"section":"head","key":"yaw_full_speed_degrees","label":"Ângulo para velocidade horizontal máxima","min":8.0,"max":40.0,"format":"{:.1f}°","description":"Giro lateral necessário para atingir a velocidade máxima.","minus":"menos = acelera com pouco giro","plus":"mais = controle progressivo e preciso"},
+    {"section":"head","key":"pitch_full_speed_degrees","label":"Ângulo para velocidade vertical máxima","min":8.0,"max":35.0,"format":"{:.1f}°","description":"Inclinação vertical necessária para atingir a velocidade máxima.","minus":"menos = acelera com pouca inclinação","plus":"mais = exige movimento maior"},
+    {"section":"head","key":"max_speed_px_per_second","label":"Velocidade máxima pela cabeça","min":300.0,"max":4000.0,"format":"{:.0f} px/s","description":"Velocidade do cursor quando o rosto atinge o ângulo máximo configurado.","minus":"menos = deslocamento mais controlado","plus":"mais = atravessa a tela rapidamente"},
+    {"section":"head","key":"response_curve","label":"Curva de resposta da cabeça","min":0.40,"max":3.0,"format":"{:.2f}","description":"Controla como a velocidade cresce depois da zona neutra.","minus":"menos = resposta forte logo no início","plus":"mais = aceleração gradual"},
+    {"section":"head","key":"smoothing_min_cutoff","label":"Estabilidade da orientação","min":0.15,"max":3.0,"format":"{:.2f}","description":"Suaviza pequenas oscilações do ângulo medido.","minus":"menos = mais estável, com algum atraso","plus":"mais = resposta direta"},
+    {"section":"head","key":"smoothing_beta","label":"Resposta do filtro da cabeça","min":0.0,"max":0.8,"format":"{:.2f}","description":"Faz o filtro acompanhar mais depressa movimentos deliberados.","minus":"menos = movimento amortecido","plus":"mais = acompanha giros rápidos"},
+    {"section":"head","key":"velocity_smoothing_seconds","label":"Fluidez da aceleração","min":0.0,"max":0.25,"format":"{:.2f} s","description":"Interpola aceleração e desaceleração do cursor entre os frames da câmera.","minus":"menos = resposta mais imediata","plus":"mais = movimento mais macio e gradual"},
+]
+
 
 class ScrollableFrame(ttk.Frame):
     def __init__(self, master, **kwargs):
@@ -90,6 +103,8 @@ class SettingsPanel(ttk.Frame):
         self.mapping_vars: dict[tuple[str, str], tuple[tk.StringVar, dict[str, str]]] = {}
         self.dominant_var = tk.StringVar(value=str(self.data["cursor"]["dominant_hand"]))
         self.overlay_var = tk.BooleanVar(value=bool(self.data["ui"].get("diagnostic_overlay", False)))
+        self.head_invert_horizontal_var = tk.BooleanVar(value=bool(self.data["head"].get("invert_horizontal", False)))
+        self.head_invert_vertical_var = tk.BooleanVar(value=bool(self.data["head"].get("invert_vertical", False)))
         self.profile_var = tk.StringVar(value=str(self.data.get("profiles", {}).get("active", "Equilibrado")))
         self.profile_name_var = tk.StringVar()
         self.saved_var = tk.StringVar(value="")
@@ -116,6 +131,7 @@ class SettingsPanel(ttk.Frame):
         self.notebook = ttk.Notebook(self)
         self.notebook.pack(fill="both", expand=True)
         self._build_general()
+        self._build_head()
         self._build_mapping("Gestos - 1 mão", "gestures_one_hand", ONE_HAND_GESTURE_LABELS)
         self._build_mapping("Gestos - 2 mãos", "gestures_two_hands", TWO_HAND_GESTURE_LABELS)
         self._build_mapping("Gestos compostos", "gestures_compound", COMPOUND_GESTURE_LABELS)
@@ -175,12 +191,46 @@ class SettingsPanel(ttk.Frame):
             self.mapping_vars[(section, gesture)] = (var, reverse)
             ttk.Combobox(body, textvariable=var, values=action_labels, state="readonly").grid(row=row, column=1, sticky="ew", padx=12, pady=8)
 
+    def _build_head(self):
+        scroll = ScrollableFrame(self.notebook)
+        self.notebook.add(scroll, text="Controle pela cabeça")
+        body = scroll.inner
+        body.columnconfigure(0, weight=1)
+        neutral = self.data["head"]
+        ttk.Label(
+            body,
+            text=f"Posição neutra atual: yaw {neutral.get('neutral_yaw_degrees', 0.0):+.1f}° | pitch {neutral.get('neutral_pitch_degrees', 0.0):+.1f}°. Use 'Calibrar cabeça' na tela principal para recalibrar movimento e eixos.",
+            wraplength=780,
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(8, 4))
+        for row, spec in enumerate(HEAD_SLIDER_SPECS, start=1):
+            card = ttk.LabelFrame(body, text=spec["label"], padding=(12, 9))
+            card.grid(row=row, column=0, sticky="ew", padx=8, pady=5); card.columnconfigure(0, weight=1)
+            value = float(self.data[spec["section"]][spec["key"]])
+            var = tk.DoubleVar(value=value); valvar = tk.StringVar(value=spec["format"].format(value))
+            self.slider_vars[(spec["section"], spec["key"])] = (var, spec)
+            self.slider_value_vars[(spec["section"], spec["key"])] = valvar
+            top = ttk.Frame(card); top.grid(row=0, column=0, sticky="ew"); top.columnconfigure(0, weight=1)
+            ttk.Label(top, text=spec["description"], wraplength=730).grid(row=0, column=0, sticky="w")
+            ttk.Label(top, textvariable=valvar, font=("Segoe UI", 10, "bold"), width=12, anchor="e").grid(row=0, column=1, sticky="e")
+            slider = ttk.Scale(card, from_=spec["min"], to=spec["max"], orient="horizontal", variable=var)
+            slider.grid(row=1, column=0, sticky="ew", pady=(8, 3))
+            slider.configure(command=lambda raw, v=valvar, s=spec: v.set(s["format"].format(float(raw))))
+            guide = ttk.Frame(card); guide.grid(row=2, column=0, sticky="ew"); guide.columnconfigure(0, weight=1); guide.columnconfigure(1, weight=1)
+            ttk.Label(guide, text=f"-  {spec['minus']}", wraplength=390).grid(row=0, column=0, sticky="w")
+            ttk.Label(guide, text=f"+  {spec['plus']}", wraplength=390).grid(row=0, column=1, sticky="e")
+        options = ttk.LabelFrame(body, text="Direção", padding=10)
+        options.grid(row=len(HEAD_SLIDER_SPECS)+1, column=0, sticky="ew", padx=8, pady=6)
+        ttk.Checkbutton(options, text="Inverter movimento horizontal", variable=self.head_invert_horizontal_var).pack(anchor="w")
+        ttk.Checkbutton(options, text="Inverter movimento vertical", variable=self.head_invert_vertical_var).pack(anchor="w", pady=(6,0))
+
     def _collect_current(self) -> dict:
         updated = copy.deepcopy(self.data)
         for (section, key), (var, _spec) in self.slider_vars.items():
             updated[section][key] = float(var.get())
         updated["cursor"]["dominant_hand"] = self.dominant_var.get()
         updated["ui"]["diagnostic_overlay"] = bool(self.overlay_var.get())
+        updated["head"]["invert_horizontal"] = bool(self.head_invert_horizontal_var.get())
+        updated["head"]["invert_vertical"] = bool(self.head_invert_vertical_var.get())
         for (section, gesture), (var, reverse) in self.mapping_vars.items():
             updated.setdefault(section, {})[gesture] = reverse[var.get()]
         return updated
@@ -199,6 +249,8 @@ class SettingsPanel(ttk.Frame):
             var.set(value); self.slider_value_vars[(section,key)].set(spec["format"].format(value))
         self.dominant_var.set(str(self.data["cursor"]["dominant_hand"]))
         self.overlay_var.set(bool(self.data["ui"].get("diagnostic_overlay", False)))
+        self.head_invert_horizontal_var.set(bool(self.data["head"].get("invert_horizontal", False)))
+        self.head_invert_vertical_var.set(bool(self.data["head"].get("invert_vertical", False)))
         self.profile_var.set(str(self.data.get("profiles", {}).get("active", "Equilibrado")))
         for (section, gesture), (var, _reverse) in self.mapping_vars.items():
             var.set(ACTION_LABELS.get(self.data.get(section, {}).get(gesture, "none"), ACTION_LABELS["none"]))
@@ -275,6 +327,26 @@ class DiagnosticsPanel(ttk.Frame):
             self._cfg = self.config_manager.snapshot()
             self._cfg_at = now
         cfg = self._cfg
+        if state.control_module == "head":
+            self.state_text.set(
+                f"módulo: CABEÇA | rosto: {'detectado' if state.face_detected else 'não detectado'}\n"
+                f"yaw: {self._fmt(state.head_yaw_degrees,1)}° | pitch: {self._fmt(state.head_pitch_degrees,1)}° | roll: {self._fmt(state.head_roll_degrees,1)}°"
+            )
+            self.index_text.set(f"desvio horizontal: {state.head_yaw_offset:+.1f}°")
+            self.middle_text.set(f"desvio vertical:   {state.head_pitch_offset:+.1f}°")
+            yaw_full = max(1.0, float(cfg["head"]["yaw_full_speed_degrees"])); pitch_full = max(1.0, float(cfg["head"]["pitch_full_speed_degrees"]))
+            self.index_bar["value"] = min(150, abs(state.head_yaw_offset) / yaw_full * 100)
+            self.middle_bar["value"] = min(150, abs(state.head_pitch_offset) / pitch_full * 100)
+            self.motion_text.set(
+                f"velocidade horizontal: {state.head_velocity_x:+.0f} px/s\n"
+                f"velocidade vertical:   {state.head_velocity_y:+.0f} px/s\n"
+                f"zona neutra: {cfg['head']['yaw_deadzone_degrees']:.1f}° horizontal / {cfg['head']['pitch_deadzone_degrees']:.1f}° vertical"
+            )
+            self.shape_text.set(
+                f"neutro calibrado: yaw {cfg['head']['neutral_yaw_degrees']:+.1f}° | pitch {cfg['head']['neutral_pitch_degrees']:+.1f}°\n"
+                "O controle usa a orientação 3D; deslocar o rosto sem girá-lo não move o cursor."
+            )
+            return
         self.state_text.set(
             f"1 mão   bruto: {state.raw_one_hand_gesture:<18} candidato: {state.one_candidate:<18} estável: {state.one_hand_gesture:<18} fase: {state.one_phase:<10} {state.one_progress*100:5.1f}%\n"
             f"2 mãos  bruto: {state.raw_two_hand_gesture:<18} candidato: {state.two_candidate:<18} estável: {state.two_hand_gesture:<18} fase: {state.two_phase:<10} {state.two_progress*100:5.1f}%\n"
@@ -403,6 +475,144 @@ class GestureCalibrationPanel(ttk.Frame):
             self.capture_btn.configure(state="disabled")
 
 
+class HeadCalibrationWindow(tk.Toplevel):
+    STAGES = [
+        ("center", "Centro", "Olhe naturalmente para a câmera, com o rosto reto."),
+        ("right", "Direita", "Gire o rosto para a SUA direita, sem deslocar o corpo."),
+        ("left", "Esquerda", "Gire o rosto para a SUA esquerda."),
+        ("up", "Cima", "Incline o rosto para cima."),
+        ("down", "Baixo", "Incline o rosto para baixo."),
+    ]
+
+    def __init__(self, master, runtime: GestureRuntime, config_manager: ConfigManager, on_done) -> None:
+        super().__init__(master)
+        self.runtime = runtime
+        self.config_manager = config_manager
+        self.on_done = on_done
+        self.stage_index = 0
+        self.samples: dict[str, list[tuple[float, float]]] = {key: [] for key, *_ in self.STAGES}
+        self.capturing = False
+        self.capture_started = 0.0
+        self.capture_seconds = 1.2
+        self.title("Calibração do movimento da cabeça")
+        self.geometry("760x500")
+        self.minsize(680, 440)
+        self.transient(master)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.runtime.command("set_control", False)
+
+        body = ttk.Frame(self, padding=20); body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Calibração da cabeça", font=("Segoe UI", 20, "bold")).pack(pady=(0, 8))
+        ttk.Label(
+            body,
+            text="Vamos medir o centro e as quatro direções. Assim o sistema identifica automaticamente se algum eixo da câmera está invertido.",
+            wraplength=680,
+            justify="center",
+        ).pack(pady=(0, 18))
+        self.stage_var = tk.StringVar(); self.instruction_var = tk.StringVar(); self.live_var = tk.StringVar(); self.status_var = tk.StringVar()
+        ttk.Label(body, textvariable=self.stage_var, font=("Segoe UI", 18, "bold")).pack(pady=5)
+        ttk.Label(body, textvariable=self.instruction_var, font=("Segoe UI", 12), wraplength=650, justify="center").pack(pady=6)
+        self.progress = ttk.Progressbar(body, maximum=100, length=560); self.progress.pack(pady=18)
+        ttk.Label(body, textvariable=self.live_var, font=("Consolas", 11)).pack(pady=5)
+        ttk.Label(body, textvariable=self.status_var, wraplength=650, justify="center").pack(pady=8)
+        controls = ttk.Frame(body); controls.pack(side="bottom", pady=8)
+        self.capture_button = ttk.Button(controls, text="Capturar esta posição", command=self.start_capture)
+        self.capture_button.pack(side="left", padx=5)
+        ttk.Button(controls, text="Cancelar", command=self.close).pack(side="left", padx=5)
+        self._show_stage()
+        self.after(50, self._tick)
+
+    def _show_stage(self):
+        if self.stage_index >= len(self.STAGES):
+            return
+        _key, label, instruction = self.STAGES[self.stage_index]
+        self.stage_var.set(f"Etapa {self.stage_index + 1}/{len(self.STAGES)} — {label}")
+        self.instruction_var.set(instruction)
+        self.status_var.set("Assuma a posição e clique em capturar. Mantenha o rosto parado durante a barra.")
+        self.capture_button.configure(state="normal", text="Capturar esta posição")
+
+    def start_capture(self):
+        if self.capturing:
+            return
+        state = self.runtime.state()
+        if not state.face_detected or state.head_yaw_degrees is None or state.head_pitch_degrees is None:
+            self.status_var.set("Rosto não detectado. Ajuste a câmera e tente novamente.")
+            return
+        key = self.STAGES[self.stage_index][0]
+        self.samples[key] = []
+        self.capturing = True
+        self.capture_started = time.monotonic()
+        self.progress["value"] = 0
+        self.status_var.set("Capturando... mantenha a posição.")
+        self.capture_button.configure(state="disabled")
+
+    def _tick(self):
+        if not self.winfo_exists():
+            return
+        state = self.runtime.state()
+        self.live_var.set(
+            f"rosto: {'detectado' if state.face_detected else 'não detectado'} | "
+            f"horizontal: {DiagnosticsPanel._fmt(state.head_yaw_degrees, 1)}° | vertical: {DiagnosticsPanel._fmt(state.head_pitch_degrees, 1)}°"
+        )
+        if self.capturing:
+            elapsed = time.monotonic() - self.capture_started
+            self.progress["value"] = min(100, elapsed / self.capture_seconds * 100)
+            if state.face_detected and state.head_yaw_degrees is not None and state.head_pitch_degrees is not None:
+                key = self.STAGES[self.stage_index][0]
+                self.samples[key].append((state.head_yaw_degrees, state.head_pitch_degrees))
+            if elapsed >= self.capture_seconds:
+                self._finish_stage()
+        self.after(50, self._tick)
+
+    def _finish_stage(self):
+        self.capturing = False
+        key = self.STAGES[self.stage_index][0]
+        values = self.samples[key]
+        if len(values) < 8:
+            self.status_var.set("Poucas amostras válidas. Mantenha o rosto visível e repita esta etapa.")
+            self.capture_button.configure(state="normal")
+            return
+        yaw_spread = statistics.pstdev(value[0] for value in values)
+        pitch_spread = statistics.pstdev(value[1] for value in values)
+        if max(yaw_spread, pitch_spread) > 2.5:
+            self.status_var.set("Houve movimento demais durante a captura. Repita mantendo a posição estável.")
+            self.capture_button.configure(state="normal")
+            return
+        self.stage_index += 1
+        self.progress["value"] = 0
+        if self.stage_index < len(self.STAGES):
+            self._show_stage()
+        else:
+            self._finish_calibration()
+
+    def _finish_calibration(self):
+        try:
+            updated, summary = calculate_head_calibration(self.samples, self.config_manager.snapshot())
+        except ValueError as exc:
+            self.stage_index = 0
+            self.samples = {key: [] for key, *_ in self.STAGES}
+            self._show_stage()
+            self.status_var.set(f"Não foi possível calibrar: {exc}. A sequência foi reiniciada.")
+            return
+        self.config_manager.replace(updated)
+        self.runtime.command("reload_config")
+        horizontal = "invertido e corrigido" if summary["invert_horizontal"] else "normal"
+        vertical = "invertido e corrigido" if summary["invert_vertical"] else "normal"
+        self.stage_var.set("Calibração concluída")
+        self.instruction_var.set(
+            f"Eixo horizontal: {horizontal} | eixo vertical: {vertical}\n"
+            f"Zona neutra: {summary['yaw_deadzone_degrees']:.1f}° / {summary['pitch_deadzone_degrees']:.1f}° | "
+            f"alcance: {summary['yaw_full_speed_degrees']:.1f}° / {summary['pitch_full_speed_degrees']:.1f}°"
+        )
+        self.status_var.set("As configurações foram salvas e aplicadas.")
+        self.capture_button.configure(text="Concluir", state="normal", command=self.close)
+        self.on_done()
+
+    def close(self):
+        self.capturing = False
+        self.destroy()
+
+
 class CalibrationWindow(tk.Toplevel):
     TARGETS=[("center",0.50,0.50,"CENTRO"),("left",0.12,0.50,"ESQUERDA"),("right",0.88,0.50,"DIREITA"),("top",0.50,0.14,"ACIMA"),("bottom",0.50,0.86,"ABAIXO")]
     def __init__(self,master,runtime:GestureRuntime,on_done) -> None:
@@ -447,10 +657,11 @@ class CalibrationWindow(tk.Toplevel):
 
 class MainApp(tk.Tk):
     def __init__(self) -> None:
-        super().__init__(); self.title("Controle por Gestos V3.0 - Mãos")
+        super().__init__(); self.title("Controle Gestual V4.0 - Mãos e Cabeça")
         self.config_manager=ConfigManager(); cfg=self.config_manager.snapshot(); self.geometry(f"{cfg['ui']['window_width']}x{cfg['ui']['window_height']}"); self.minsize(940,640)
         self.runtime=GestureRuntime(self.config_manager); self.runtime.start(); self.preview_visible=bool(cfg["ui"].get("preview_visible",True)); self.photo=None; self.preview_seq=-1
         self.camera_var=tk.StringVar(); self.status_var=tk.StringVar(value="Inicializando"); self.detail_var=tk.StringVar(value="")
+        self.module_var=tk.StringVar(value="Cabeça" if cfg.get("control",{}).get("module")=="head" else "Mãos")
         self._last_camera_indexes=(); self._last_control_enabled=None; self._runtime_preview_enabled=None
         self.current_view = "control"
         self._build(); self.protocol("WM_DELETE_WINDOW",self.close); self.bind("<FocusIn>",lambda _event:self.after_idle(self._sync_preview_processing)); self.after(80,self.refresh_ui)
@@ -459,10 +670,12 @@ class MainApp(tk.Tk):
         top=ttk.Frame(self,padding=10); top.pack(fill="x")
         ttk.Label(top,text="Câmera:").pack(side="left"); self.camera_combo=ttk.Combobox(top,textvariable=self.camera_var,state="readonly",width=7); self.camera_combo.pack(side="left",padx=(6,6)); self.camera_combo.bind("<<ComboboxSelected>>",self.change_camera)
         ttk.Button(top,text="Atualizar",command=lambda:self.runtime.command("refresh_cameras")).pack(side="left")
+        ttk.Label(top,text="Módulo:").pack(side="left",padx=(10,3)); self.module_combo=ttk.Combobox(top,textvariable=self.module_var,values=["Mãos","Cabeça"],state="readonly",width=8); self.module_combo.pack(side="left"); self.module_combo.bind("<<ComboboxSelected>>",self.change_module)
         self.control_button=ttk.Button(top,text="Ativar controle",command=lambda:self.runtime.command("toggle_control")); self.control_button.pack(side="left",padx=6)
-        ttk.Button(top,text="Calibrar movimento",command=self.open_calibration).pack(side="left",padx=3)
-        ttk.Button(top,text="Calibrar gestos",command=lambda:self.show_view("gesture_cal")).pack(side="left",padx=3)
-        ttk.Button(top,text="Diagnóstico",command=lambda:self.show_view("diagnostics")).pack(side="left",padx=3)
+        self.movement_cal_button=ttk.Button(top,text="Calibrar movimento",command=self.open_calibration); self.movement_cal_button.pack(side="left",padx=3)
+        self.gesture_cal_button=ttk.Button(top,text="Calibrar gestos",command=lambda:self.show_view("gesture_cal")); self.gesture_cal_button.pack(side="left",padx=3)
+        self.head_cal_button=ttk.Button(top,text="Calibrar cabeça",command=self.open_head_calibration); self.head_cal_button.pack(side="left",padx=3)
+        self.diagnostic_button=ttk.Button(top,text="Diagnóstico",command=lambda:self.show_view("diagnostics")); self.diagnostic_button.pack(side="left",padx=3)
         ttk.Button(top,text="Configurações",command=lambda:self.show_view("settings")).pack(side="left",padx=3)
         self.preview_button=ttk.Button(top,text="Ocultar vídeo" if self.preview_visible else "Mostrar vídeo",command=self.toggle_preview); self.preview_button.pack(side="right")
 
@@ -477,6 +690,7 @@ class MainApp(tk.Tk):
         self.preview_frame=ttk.Frame(self.control_view,padding=10); self.preview_label=ttk.Label(self.preview_frame,anchor="center"); self.preview_label.pack(fill="both",expand=True)
         self.footer=ttk.Label(self.control_view,text="Tracking e preview são independentes. Ocultar o vídeo libera ainda mais CPU.",anchor="center"); self.footer.pack(side="bottom",fill="x",padx=10,pady=8)
         if self.preview_visible: self.preview_frame.pack(fill="both",expand=True,before=self.footer)
+        self._update_module_controls("head" if self.module_var.get()=="Cabeça" else "hands")
         self.show_view("control")
 
     def show_view(self,name):
@@ -493,6 +707,30 @@ class MainApp(tk.Tk):
         value=self.camera_var.get().strip()
         if value:
             index=int(value); cfg=self.config_manager.snapshot(); cfg["camera"]["preferred_index"]=index; self.config_manager.replace(cfg); self.runtime.command("select_camera",index)
+
+    def change_module(self, _event=None):
+        module = "head" if self.module_var.get() == "Cabeça" else "hands"
+        cfg = self.config_manager.snapshot(); cfg.setdefault("control", {})["module"] = module
+        self.config_manager.replace(cfg); self.runtime.command("reload_config")
+        self._update_module_controls(module)
+
+    def _update_module_controls(self, module):
+        head = module == "head"
+        if head:
+            self.movement_cal_button.pack_forget(); self.gesture_cal_button.pack_forget()
+            self.head_cal_button.pack(side="left", padx=3, before=self.diagnostic_button)
+        else:
+            self.head_cal_button.pack_forget()
+            self.movement_cal_button.pack(side="left", padx=3, before=self.diagnostic_button)
+            self.gesture_cal_button.pack(side="left", padx=3, before=self.diagnostic_button)
+        self.footer.configure(text=("Gire ou incline o rosto para mover; volte ao centro para parar." if head else "Tracking e preview são independentes. Ocultar o vídeo libera ainda mais CPU."))
+
+    def open_head_calibration(self):
+        state = self.runtime.state()
+        if not state.face_detected:
+            messagebox.showwarning("Calibrar cabeça", "Olhe para a câmera e aguarde o rosto ser detectado.", parent=self)
+            return
+        HeadCalibrationWindow(self, self.runtime, self.config_manager, lambda: self.settings_view.reload_from_disk())
 
     def toggle_preview(self):
         self.preview_visible=not self.preview_visible; cfg=self.config_manager.snapshot(); cfg["ui"]["preview_visible"]=self.preview_visible; self.config_manager.replace(cfg); self._sync_preview_processing()
@@ -517,7 +755,10 @@ class MainApp(tk.Tk):
         if indexes!=self._last_camera_indexes: self.camera_combo["values"]=indexes; self._last_camera_indexes=indexes
         if state.active_camera is not None and self.camera_var.get()!=str(state.active_camera): self.camera_var.set(str(state.active_camera))
         if self.status_var.get()!=state.message: self.status_var.set(state.message)
-        detail=f"FPS tracking {state.fps:.1f} | mãos {state.hand_count} | 1M {state.one_hand_gesture}/{state.one_phase} | composto {state.compound_gesture} | 2M {state.two_hand_gesture} | ação {state.active_action}"
+        if state.control_module == "head":
+            detail=f"FPS tracking {state.fps:.1f} | rosto {'detectado' if state.face_detected else 'não detectado'} | yaw {DiagnosticsPanel._fmt(state.head_yaw_degrees,1)}° | pitch {DiagnosticsPanel._fmt(state.head_pitch_degrees,1)}° | velocidade {state.head_velocity_x:+.0f}, {state.head_velocity_y:+.0f} px/s"
+        else:
+            detail=f"FPS tracking {state.fps:.1f} | mãos {state.hand_count} | 1M {state.one_hand_gesture}/{state.one_phase} | composto {state.compound_gesture} | 2M {state.two_hand_gesture} | ação {state.active_action}"
         if self.detail_var.get()!=detail: self.detail_var.set(detail)
         if self._last_control_enabled!=state.control_enabled:
             self.control_button.configure(text="Pausar controle" if state.control_enabled else "Ativar controle"); self._last_control_enabled=state.control_enabled

@@ -103,6 +103,7 @@ BUILTIN_PROFILES: dict[str, dict] = {
 PROFILE_SECTIONS = (
     "tracking",
     "cursor",
+    "head",
     "actions",
     "bimanual",
     "compound",

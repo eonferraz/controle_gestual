@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parent
 CONFIG_FILE = ROOT / "config.json"
 
 DEFAULT_CONFIG: dict[str, Any] = {
+    "control": {
+        "module": "hands",
+    },
     "camera": {
         "scan_limit": 12,
         "scan_interval_seconds": 5.0,
@@ -19,6 +22,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "tracking_width": 480,
         "mirror": True,
         "preferred_index": None,
+        "startup_grace_seconds": 1.5,
+        "read_failure_limit": 12,
     },
     "tracking": {
         "max_hands": 2,
@@ -50,6 +55,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "one_euro_min_cutoff": 0.85,
         "one_euro_beta": 0.70,
         "one_euro_d_cutoff": 1.0,
+    },
+    "head": {
+        "detection_confidence": 0.60,
+        "tracking_confidence": 0.60,
+        "neutral_yaw_degrees": 0.0,
+        "neutral_pitch_degrees": 0.0,
+        "yaw_deadzone_degrees": 3.5,
+        "pitch_deadzone_degrees": 3.0,
+        "yaw_full_speed_degrees": 20.0,
+        "pitch_full_speed_degrees": 16.0,
+        "max_speed_px_per_second": 1650.0,
+        "response_curve": 1.35,
+        "smoothing_min_cutoff": 0.65,
+        "smoothing_beta": 0.08,
+        "velocity_smoothing_seconds": 0.08,
+        "invert_horizontal": False,
+        "invert_vertical": False,
     },
     "actions": {
         "click_cooldown_seconds": 0.14,

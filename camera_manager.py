@@ -20,6 +20,7 @@ class DynamicCameraManager:
         self.settings = dict(settings)
         self.capture: Any | None = None
         self.active_index: int | None = None
+        self.active_opened_at = 0.0
         self.failures = 0
 
         self._available: list[int] = []
@@ -28,6 +29,8 @@ class DynamicCameraManager:
         self._scan_now = threading.Event()
         self._full_scan_now = threading.Event()
         self._stop = threading.Event()
+        self._last_scan_started = 0.0
+        self._scan_timing_lock = threading.Lock()
         self._scan_thread = threading.Thread(target=self._scan_loop, name="CameraScanner", daemon=True)
 
         # A câmera configurada é o caminho comum. Abri-la antes de iniciar a
@@ -80,19 +83,39 @@ class DynamicCameraManager:
 
         cap = None
         for backend in backends:
-            candidate = self.cv2.VideoCapture(index, backend)
-            if candidate.isOpened():
-                cap = candidate
-                break
-            candidate.release()
+            candidate = None
+            try:
+                candidate = self.cv2.VideoCapture(index, backend)
+                if candidate is not None and candidate.isOpened():
+                    cap = candidate
+                    break
+            except Exception:
+                # Drivers virtuais/antigos podem lançar cv2.error em vez de
+                # simplesmente informar que o backend não abriu.
+                pass
+            if candidate is not None:
+                try:
+                    candidate.release()
+                except Exception:
+                    pass
         if cap is None:
             return None
         if configure:
-            cap.set(self.cv2.CAP_PROP_FRAME_WIDTH, int(settings.get("width", 640)))
-            cap.set(self.cv2.CAP_PROP_FRAME_HEIGHT, int(settings.get("height", 360)))
+            # A resolução é uma preferência, não requisito. Certos drivers
+            # abrem normalmente, mas lançam uma exceção C++ ao configurar uma
+            # propriedade específica. Nesse caso mantemos o padrão da câmera.
+            self._safe_set(cap, self.cv2.CAP_PROP_FRAME_WIDTH, int(settings.get("width", 640)))
+            self._safe_set(cap, self.cv2.CAP_PROP_FRAME_HEIGHT, int(settings.get("height", 360)))
             if hasattr(self.cv2, "CAP_PROP_BUFFERSIZE"):
-                cap.set(self.cv2.CAP_PROP_BUFFERSIZE, 1)
+                self._safe_set(cap, self.cv2.CAP_PROP_BUFFERSIZE, 1)
         return cap
+
+    @staticmethod
+    def _safe_set(capture, prop, value) -> bool:
+        try:
+            return bool(capture.set(prop, value))
+        except Exception:
+            return False
 
     def _probe(self, index: int) -> bool:
         """Probe leve: abre o dispositivo, sem configurar resolução nem ler frame."""
@@ -139,11 +162,16 @@ class DynamicCameraManager:
         # não abre backends periodicamente: isso pode bloquear o driver que está
         # entregando os frames. Uma busca completa ocorre apenas sob solicitação.
         while not self._stop.is_set():
+            # Descarta pedidos redundantes acumulados antes do início desta
+            # varredura. Um novo pedido feito durante ela permanece sinalizado.
+            self._scan_now.clear()
             settings = self._settings_snapshot()
             full_scan = self._full_scan_now.is_set()
             self._full_scan_now.clear()
             scan_while_active = bool(settings.get("scan_while_active", False))
             if full_scan or self.active_index is None or scan_while_active:
+                with self._scan_timing_lock:
+                    self._last_scan_started = time.monotonic()
                 try:
                     self._perform_scan(full=full_scan)
                 except Exception:
@@ -151,13 +179,19 @@ class DynamicCameraManager:
                     pass
             interval = max(1.0, float(settings.get("scan_interval_seconds", 5.0)))
             self._scan_now.wait(timeout=interval)
-            self._scan_now.clear()
 
     def refresh(self, force: bool = False) -> list[int]:
         """Agenda uma nova enumeração sem bloquear o thread chamador."""
         if force:
             self._full_scan_now.set()
             self._scan_now.set()
+        else:
+            settings = self._settings_snapshot()
+            interval = max(1.0, float(settings.get("scan_interval_seconds", 5.0)))
+            with self._scan_timing_lock:
+                due = time.monotonic() - self._last_scan_started >= interval
+            if due:
+                self._scan_now.set()
         return self.available
 
     def _add_available(self, index: int) -> None:
@@ -173,18 +207,28 @@ class DynamicCameraManager:
             self._available = [i for i in self._available if i != index]
 
     def select(self, index: int | None) -> bool:
-        if index == self.active_index and self.capture is not None and self.capture.isOpened():
-            return True
+        if index == self.active_index and self.capture is not None:
+            try:
+                if self.capture.isOpened():
+                    return True
+            except Exception:
+                pass
         self.release_active()
         if index is None:
             return False
-        cap = self._open(int(index), configure=True)
+        try:
+            cap = self._open(int(index), configure=True)
+        except Exception:
+            cap = None
         if cap is None:
             self._remove_available(int(index))
-            self.refresh(force=True)
+            # Procura a primeira câmera válida, sem sondar obrigatoriamente
+            # todos os índices como faz o botão manual "Atualizar".
+            self._scan_now.set()
             return False
         self.capture = cap
         self.active_index = int(index)
+        self.active_opened_at = time.monotonic()
         self.failures = 0
         self._add_available(self.active_index)
         return True
@@ -208,17 +252,26 @@ class DynamicCameraManager:
             if self.capture is None:
                 return None
 
-        ok, frame = self.capture.read()
+        try:
+            ok, frame = self.capture.read()
+        except Exception:
+            ok, frame = False, None
         if ok and frame is not None:
             self.failures = 0
             return frame
 
         self.failures += 1
-        if self.failures >= 4:
+        settings = self._settings_snapshot()
+        startup_grace = max(0.0, float(settings.get("startup_grace_seconds", 1.5)))
+        failure_limit = max(4, int(settings.get("read_failure_limit", 12)))
+        warming_up = time.monotonic() - self.active_opened_at < startup_grace
+        if not warming_up and self.failures >= failure_limit:
             lost = self.active_index
             self.release_active()
             self._remove_available(lost)
-            self.refresh(force=True)
+            # Recuperação leve: acorda o scanner, que para na primeira câmera
+            # funcional. Uma enumeração completa fica reservada ao usuário.
+            self._scan_now.set()
             # Pode existir outra câmera já conhecida; troca sem aguardar o scan.
             choice = self._best_available()
             if choice is not None and choice != lost:
@@ -233,6 +286,7 @@ class DynamicCameraManager:
                 pass
         self.capture = None
         self.active_index = None
+        self.active_opened_at = 0.0
         self.failures = 0
 
     def close(self) -> None:

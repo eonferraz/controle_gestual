@@ -1,6 +1,24 @@
-# Controle por Gestos V3.0 — Mãos
+# Controle Gestual V4.0 — Mãos e Cabeça
 
-Versão consolidada focada apenas em **mãos + mouse**, mantendo o pipeline leve: uma única inferência MediaPipe por frame e toda a inteligência adicional calculada a partir dos landmarks já disponíveis.
+O aplicativo agora possui dois módulos selecionáveis na mesma interface:
+
+- **Mãos**: mantém o controle, gestos, cliques e calibrações existentes.
+- **Cabeça**: move o cursor pela orientação 3D do rosto (yaw e pitch), e não pela posição do rosto no quadro.
+
+## Controle pela cabeça
+
+Selecione **Cabeça** no campo **Módulo** e clique em **Calibrar cabeça**. O assistente captura centro, direita, esquerda, cima e baixo para definir o ponto neutro, medir sua amplitude confortável e corrigir automaticamente eixos invertidos pela câmera.
+
+- girar o rosto à direita/esquerda move o cursor horizontalmente;
+- inclinar o rosto para cima/baixo move o cursor verticalmente;
+- voltar à zona neutra para o cursor;
+- perder a detecção do rosto interrompe o movimento imediatamente.
+
+A aba **Configurações > Controle pela cabeça** permite ajustar zona neutra, ângulos de velocidade máxima, velocidade, curva de resposta, suavização e inversão dos eixos. O preview desenha o contorno do rosto e uma seta com sua orientação.
+
+O cursor é interpolado a 120 Hz, independentemente do FPS da câmera, preservando frações de pixel para manter movimentos lentos contínuos e acelerações suaves.
+
+O pipeline continua leve: apenas o rastreador do módulo selecionado executa inferência em cada frame; o outro permanece inativo.
 
 ## Novidades da V3
 
@@ -91,7 +109,7 @@ A V3 não adiciona outro modelo de IA. O pipeline continua:
 
 ```text
 CÂMERA
-  -> MediaPipe Hands (1x por frame)
+  -> MediaPipe Hands ou Face Mesh (1x por frame)
   -> landmarks
   -> filtros temporais
   -> métricas leves / máquina de estados

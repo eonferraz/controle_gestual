@@ -17,6 +17,8 @@ from calibration import HandCalibration
 from camera_manager import DynamicCameraManager
 from config_manager import ConfigManager
 from gesture_engine import GestureEngine
+from head_control import head_motion
+from head_tracker import HeadTracker
 from hand_tracker import HandObservation, HandTracker
 from mouse_controller import MouseController
 from native_log_silencer import NativeLogSilencer
@@ -26,6 +28,7 @@ from temporal import OneEuroFilter
 
 @dataclass
 class RuntimeState:
+    control_module: str = "hands"
     camera_indexes: list[int] = field(default_factory=list)
     active_camera: int | None = None
     fps: float = 0.0
@@ -67,6 +70,15 @@ class RuntimeState:
     dynamic_deadzone: float = 0.0
     cursor_speed_limit: float = 0.0
     cursor_target_distance: float = 0.0
+
+    face_detected: bool = False
+    head_yaw_degrees: float | None = None
+    head_pitch_degrees: float | None = None
+    head_roll_degrees: float | None = None
+    head_yaw_offset: float = 0.0
+    head_pitch_offset: float = 0.0
+    head_velocity_x: float = 0.0
+    head_velocity_y: float = 0.0
 
 
 class GestureRuntime:
@@ -145,17 +157,26 @@ class GestureRuntime:
     def _run(self) -> None:
         prioritize_current_thread()
         cfg = self.config_manager.snapshot()
+        self._set(control_module=str(cfg.get("control", {}).get("module", "hands")))
         mouse = MouseController()
         calibration = HandCalibration.load()
         cameras = DynamicCameraManager(cfg["camera"])
-        silencer = NativeLogSilencer(seconds=2.0)
+        # Alguns avisos do primeiro frame são emitidos com atraso por threads
+        # internas do MediaPipe; seis segundos cobrem construção e aquecimento.
+        silencer = NativeLogSilencer(seconds=6.0)
         silencer.start()
         try:
-            tracker = HandTracker(cfg["tracking"])
-        finally:
+            hand_tracker = HandTracker(cfg["tracking"])
+        except Exception:
             silencer.stop()
+            raise
         engine = GestureEngine(mouse, cfg)
+        head_tracker: HeadTracker | None = None
         filters: dict[str, tuple[OneEuroFilter, OneEuroFilter]] = {}
+        head_filters = (
+            OneEuroFilter(cfg["head"]["smoothing_min_cutoff"], cfg["head"]["smoothing_beta"], 1.0),
+            OneEuroFilter(cfg["head"]["smoothing_min_cutoff"], cfg["head"]["smoothing_beta"], 1.0),
+        )
 
         def filter_pair(key: str):
             if key not in filters:
@@ -168,10 +189,14 @@ class GestureRuntime:
         def reset_filters():
             for fx, fy in filters.values():
                 fx.reset(); fy.reset()
+            head_filters[0].reset(); head_filters[1].reset()
+            mouse.reset_velocity_clock()
 
         def configure_filters():
             for fx, fy in filters.values():
                 fx.configure(cfg["cursor"]["one_euro_min_cutoff"], cfg["cursor"]["one_euro_beta"], cfg["cursor"]["one_euro_d_cutoff"])
+            head_filters[0].configure(cfg["head"]["smoothing_min_cutoff"], cfg["head"]["smoothing_beta"], 1.0)
+            head_filters[1].configure(cfg["head"]["smoothing_min_cutoff"], cfg["head"]["smoothing_beta"], 1.0)
 
         screen = mouse.screen_size()
         frame_counter = 0
@@ -183,9 +208,13 @@ class GestureRuntime:
         last_primary_center: tuple[float, float] | None = None
         last_primary_at: float | None = None
         hand_speed = 0.0
+        latest_head_angles: tuple[float, float] | None = None
 
         try:
             while not self._stop.is_set():
+                # Os avisos do TFLite podem chegar de threads nativas depois
+                # que o construtor retorna; por isso a supressão é temporizada.
+                silencer.update()
                 while True:
                     try:
                         name, value = self.commands.get_nowait()
@@ -212,16 +241,33 @@ class GestureRuntime:
                         preview_enabled = bool(value)
                     elif name == "reload_config":
                         cfg = self.config_manager.load()
+                        self._set(control_module=str(cfg.get("control", {}).get("module", "hands")))
                         cameras.update_settings(cfg["camera"])
-                        tracker.update_settings(cfg["tracking"])
+                        hand_tracker.update_settings(cfg["tracking"])
+                        if head_tracker is not None:
+                            head_tracker.update_settings(cfg["head"])
                         engine.update_config(cfg)
                         configure_filters()
+                        reset_filters(); last_primary_center = None; last_primary_at = None
                         preview_fps = max(1.0, min(30.0, float(cfg["ui"].get("preview_fps", 12.0))))
+                    elif name == "calibrate_head" and latest_head_angles is not None:
+                        cfg["head"]["neutral_yaw_degrees"] = latest_head_angles[0]
+                        cfg["head"]["neutral_pitch_degrees"] = latest_head_angles[1]
+                        self.config_manager.replace(cfg)
+                        reset_filters()
                     elif name == "reload_calibration":
                         calibration = HandCalibration.load()
                         reset_filters(); last_primary_center = None; last_primary_at = None
 
-                frame = cameras.read()
+                try:
+                    frame = cameras.read()
+                except Exception:
+                    # Uma falha nativa específica do driver não pode encerrar
+                    # toda a thread de gestos; descartamos a câmera e deixamos
+                    # o gerenciador procurar/reabrir um dispositivo válido.
+                    cameras.release_active()
+                    cameras.refresh(force=True)
+                    frame = None
                 if frame is None:
                     if had_camera_frame:
                         self._publish_preview(None); had_camera_frame = False
@@ -243,8 +289,23 @@ class GestureRuntime:
 
                 tracking_frame = self._resize_for_tracking(frame, int(cfg["camera"].get("tracking_width", 480)))
                 rgb = cv2.cvtColor(tracking_frame, cv2.COLOR_BGR2RGB)
-                observations = tracker.process_all(rgb)
                 now = time.monotonic()
+                module = str(cfg.get("control", {}).get("module", "hands")).lower()
+                if module not in {"hands", "head"}:
+                    module = "hands"
+                head_observation = None
+                if module == "head":
+                    if head_tracker is None:
+                        silencer.start()
+                        try:
+                            head_tracker = HeadTracker(cfg["head"])
+                        except Exception:
+                            silencer.stop()
+                            raise
+                    observations = []
+                    head_observation = head_tracker.process(rgb)
+                else:
+                    observations = hand_tracker.process_all(rgb)
 
                 for slot, obs in enumerate(sorted(observations, key=lambda o: o.center[0])):
                     key = obs.handedness if obs.handedness in {"left", "right"} else f"slot-{slot}"
@@ -255,7 +316,10 @@ class GestureRuntime:
                 move_diag_deadzone = 0.0
                 move_diag_speed = 0.0
                 move_diag_distance = 0.0
-                if primary is not None:
+                head_yaw = head_pitch = head_roll = None
+                head_yaw_offset = head_pitch_offset = 0.0
+                head_velocity_x = head_velocity_y = 0.0
+                if module == "hands" and primary is not None:
                     smooth_center = primary.center
                     if last_primary_center is not None and last_primary_at is not None:
                         dt = max(1e-3, now - last_primary_at)
@@ -289,11 +353,36 @@ class GestureRuntime:
                         move_diag_deadzone = md.dynamic_deadzone
                         move_diag_speed = md.speed_limit
                         move_diag_distance = md.target_distance
+                elif module == "hands":
+                    smooth_center = None
+                    last_primary_center = None
+                    last_primary_at = None
+                    hand_speed = 0.0
                 else:
                     smooth_center = None
                     last_primary_center = None
                     last_primary_at = None
                     hand_speed = 0.0
+                    if head_observation is not None:
+                        head_yaw = head_filters[0].filter(head_observation.yaw, now)
+                        head_pitch = head_filters[1].filter(head_observation.pitch, now)
+                        head_roll = head_observation.roll
+                        latest_head_angles = (head_yaw, head_pitch)
+                        motion = head_motion(head_yaw, head_pitch, cfg["head"])
+                        head_yaw_offset = motion.yaw_offset
+                        head_pitch_offset = motion.pitch_offset
+                        head_velocity_x = motion.velocity_x
+                        head_velocity_y = motion.velocity_y
+                        if engine.control_enabled:
+                            mouse.set_velocity(
+                                motion.velocity_x,
+                                motion.velocity_y,
+                                smoothing_seconds=float(cfg["head"].get("velocity_smoothing_seconds", 0.08)),
+                            )
+                        else:
+                            mouse.reset_velocity_clock()
+                    else:
+                        mouse.reset_velocity_clock()
 
                 output = engine.update(observations, now)
 
@@ -301,14 +390,22 @@ class GestureRuntime:
                     # O frame de tracking não é mais usado neste ciclo, portanto
                     # pode receber o desenho sem uma alocação/cópia adicional.
                     preview = tracking_frame
-                    tracker.draw(preview, observations)
-                    text = (
-                        f"Maos {len(observations)} | {output.one_hand_gesture}/{output.one_phase} | "
-                        f"2M {output.two_hand_gesture} | Acao {output.active_action}"
-                    )
+                    if module == "head":
+                        assert head_tracker is not None
+                        head_tracker.draw(preview, head_observation)
+                        text = "Cabeca | rosto nao detectado" if head_observation is None else f"Cabeca | yaw {head_yaw:+.1f} | pitch {head_pitch:+.1f}"
+                    else:
+                        hand_tracker.draw(preview, observations)
+                        text = (
+                            f"Maos {len(observations)} | {output.one_hand_gesture}/{output.one_phase} | "
+                            f"2M {output.two_hand_gesture} | Acao {output.active_action}"
+                        )
                     cv2.putText(preview, text, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (255, 255, 255), 1, cv2.LINE_AA)
-                    if bool(cfg["ui"].get("diagnostic_overlay", False)) and primary is not None:
-                        line2 = f"pinch {primary.index_pinch_ratio:.2f}/{cfg['tracking']['index_pinch_threshold']:.2f} | vel {hand_speed:.2f}"
+                    if bool(cfg["ui"].get("diagnostic_overlay", False)) and (primary is not None or head_observation is not None):
+                        if module == "head":
+                            line2 = f"desvio {head_yaw_offset:+.1f}/{head_pitch_offset:+.1f} | vel {head_velocity_x:+.0f}/{head_velocity_y:+.0f}"
+                        else:
+                            line2 = f"pinch {primary.index_pinch_ratio:.2f}/{cfg['tracking']['index_pinch_threshold']:.2f} | vel {hand_speed:.2f}"
                         cv2.putText(preview, line2, (8, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (255, 255, 255), 1, cv2.LINE_AA)
                     self._publish_preview(preview)
                     next_preview_at = now + (1.0 / preview_fps)
@@ -322,6 +419,7 @@ class GestureRuntime:
                     fps_started = now
 
                 self._set(
+                    control_module=module,
                     camera_indexes=cameras.available,
                     active_camera=cameras.active_index,
                     fps=fps,
@@ -356,10 +454,21 @@ class GestureRuntime:
                     dynamic_deadzone=move_diag_deadzone,
                     cursor_speed_limit=move_diag_speed,
                     cursor_target_distance=move_diag_distance,
-                    message="Controle ativo" if output.control_enabled else "Controle pausado",
+                    face_detected=head_observation is not None,
+                    head_yaw_degrees=head_yaw,
+                    head_pitch_degrees=head_pitch,
+                    head_roll_degrees=head_roll,
+                    head_yaw_offset=head_yaw_offset,
+                    head_pitch_offset=head_pitch_offset,
+                    head_velocity_x=head_velocity_x,
+                    head_velocity_y=head_velocity_y,
+                    message=("Rosto não detectado" if module == "head" and head_observation is None else ("Controle ativo" if output.control_enabled else "Controle pausado")),
                 )
         finally:
+            silencer.stop()
             engine.close()
-            tracker.close()
+            hand_tracker.close()
+            if head_tracker is not None:
+                head_tracker.close()
             cameras.close()
-            mouse.release_all()
+            mouse.close()

@@ -26,7 +26,12 @@ class NativeLogSilencer:
         return self._saved_fd is not None
 
     def start(self) -> None:
-        if self.active or self._seconds <= 0.0:
+        if self._seconds <= 0.0:
+            return
+        if self.active:
+            # Uma segunda inicialização nativa (por exemplo, ao trocar de Mãos
+            # para Cabeça) prolonga a janela para cobrir logs assíncronos.
+            self._until = max(self._until, time.monotonic() + self._seconds)
             return
         try:
             stderr_fd = sys.stderr.fileno()
